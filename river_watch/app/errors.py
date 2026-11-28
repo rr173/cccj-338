@@ -24,3 +24,9 @@ class Conflict(DomainError):
 
 class Unprocessable(DomainError):
     status_code = 422
+
+
+class Infeasible(DomainError):
+    """额度/水流在当前网络下无法兑现（全局可兑现性校验失败）。"""
+
+    status_code = 422

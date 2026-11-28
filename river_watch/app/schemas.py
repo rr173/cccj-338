@@ -66,3 +66,52 @@ class ReceiveResampleIn(BaseModel):
 
 class PublishIn(BaseModel):
     note: str | None = None
+
+
+# ====================================================================
+# 应急取水额度分配（全部水量均为非负整数，由各字段 ge=0/gt=0 约束）
+# ====================================================================
+class PeriodIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=128)
+
+
+class ReachBindingIn(BaseModel):
+    reach_id: int
+    round_id: int
+
+
+class EdgeIn(BaseModel):
+    from_reach_id: int
+    to_reach_id: int
+    capacity: int = Field(ge=0)
+
+
+class SupplyPointIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    reach_id: int
+    amount: int = Field(ge=0)
+
+
+class WithdrawalRequestIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    target_reach_id: int
+    demand: int = Field(ge=0)
+    priority: int
+
+
+class SupplyAdjustIn(BaseModel):
+    amount: int = Field(ge=0)
+
+
+class RequestAdjustIn(BaseModel):
+    demand: int | None = Field(default=None, ge=0)
+    priority: int | None = None
+
+
+class DrawIn(BaseModel):
+    request_id: int
+    amount: int = Field(gt=0)
+    allocation_id: int | None = Field(
+        default=None, description="可选：指定领取所针对的分配版本；不传则使用当前 active 版本"
+    )

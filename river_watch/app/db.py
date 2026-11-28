@@ -12,12 +12,18 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "river_watch.db"
+
+# 进程内写锁：服务以单连接 + 多线程方式运行，sqlite3 连接对象不应被多个
+# 线程交替使用。所有写事务在同一线程内"取锁 → BEGIN IMMEDIATE → 提交/回滚
+# → 放锁"完整执行，既串行化并发写入，也避免连接状态跨线程串扰。
+_WRITE_LOCK = threading.RLock()
 
 
 def utcnow_iso() -> str:
@@ -135,6 +141,116 @@ CREATE TABLE IF NOT EXISTS publications (
     superseded_reason TEXT,
     published_at   TEXT NOT NULL
 );
+
+-- ===================================================================
+-- 应急取水额度分配（供水期 / 输水网 / 供水点 / 取水申请 / 分配 / 领取）
+-- 全部水量为统一单位的非负整数；回执为不可变事实，重分配只替换未领承诺。
+-- ===================================================================
+
+-- 供水期 --------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS supply_periods (
+    id          INTEGER PRIMARY KEY,
+    code        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'open'
+                CHECK (status IN ('open', 'closed')),
+    started_at  TEXT,                               -- 首次分配时刻：此后网/边/供水点/绑定冻结
+    created_at  TEXT NOT NULL
+);
+
+-- 参与输水的河段与已有采样轮次绑定（达标才允许过水/供水） --------------
+CREATE TABLE IF NOT EXISTS period_reaches (
+    period_id   INTEGER NOT NULL REFERENCES supply_periods(id),
+    reach_id    INTEGER NOT NULL REFERENCES reaches(id),
+    round_id    INTEGER NOT NULL REFERENCES rounds(id),
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (period_id, reach_id)
+);
+
+-- 输水网有向边（DAG；本期整数水量上限，首次分配后冻结） ---------------
+CREATE TABLE IF NOT EXISTS period_edges (
+    id            INTEGER PRIMARY KEY,
+    period_id     INTEGER NOT NULL REFERENCES supply_periods(id),
+    from_reach_id INTEGER NOT NULL REFERENCES reaches(id),
+    to_reach_id   INTEGER NOT NULL REFERENCES reaches(id),
+    capacity      INTEGER NOT NULL CHECK (capacity >= 0),
+    created_at    TEXT NOT NULL,
+    UNIQUE(period_id, from_reach_id, to_reach_id)
+);
+
+-- 供水点（位于某河段；本期整数总量，开始后不得低于已实际消耗） ---------
+CREATE TABLE IF NOT EXISTS supply_points (
+    id          INTEGER PRIMARY KEY,
+    period_id   INTEGER NOT NULL REFERENCES supply_periods(id),
+    code        TEXT NOT NULL,
+    reach_id    INTEGER NOT NULL REFERENCES reaches(id),
+    amount      INTEGER NOT NULL CHECK (amount >= 0),
+    created_at  TEXT NOT NULL,
+    UNIQUE(period_id, code)
+);
+
+-- 取水申请（目的河段、需求总量、优先级；小值优先，同级按创建顺序） -----
+CREATE TABLE IF NOT EXISTS withdrawal_requests (
+    id              INTEGER PRIMARY KEY,
+    period_id       INTEGER NOT NULL REFERENCES supply_periods(id),
+    code            TEXT NOT NULL,
+    target_reach_id INTEGER NOT NULL REFERENCES reaches(id),
+    demand          INTEGER NOT NULL CHECK (demand >= 0),
+    priority        INTEGER NOT NULL,
+    created_at      TEXT NOT NULL,
+    UNIQUE(period_id, code)
+);
+
+-- 分配版本（active 可领取；suspended 未领部分暂停；superseded 已被替换）
+CREATE TABLE IF NOT EXISTS allocations (
+    id              INTEGER PRIMARY KEY,
+    period_id       INTEGER NOT NULL REFERENCES supply_periods(id),
+    version         INTEGER NOT NULL,               -- 供水期内单调递增
+    status          TEXT NOT NULL
+                    CHECK (status IN ('active', 'suspended', 'superseded')),
+    suspend_reason  TEXT,
+    safety_snapshot TEXT NOT NULL,                  -- 分配时刻各绑定河段结论 JSON
+    created_at      TEXT NOT NULL,
+    UNIQUE(period_id, version)
+);
+
+-- 各申请在某分配版本下的可领总额度（含已领下限） -----------------------
+CREATE TABLE IF NOT EXISTS allocation_entries (
+    allocation_id INTEGER NOT NULL REFERENCES allocations(id),
+    request_id    INTEGER NOT NULL REFERENCES withdrawal_requests(id),
+    quota         INTEGER NOT NULL CHECK (quota >= 0),
+    PRIMARY KEY (allocation_id, request_id)
+);
+
+-- 领取回执（幂等键唯一；同键同内容重放返回原回执，同键异内容冲突） -----
+CREATE TABLE IF NOT EXISTS draw_receipts (
+    id              INTEGER PRIMARY KEY,
+    period_id       INTEGER NOT NULL REFERENCES supply_periods(id),
+    request_id      INTEGER NOT NULL REFERENCES withdrawal_requests(id),
+    allocation_id   INTEGER NOT NULL REFERENCES allocations(id),
+    idempotency_key TEXT NOT NULL,
+    amount          INTEGER NOT NULL CHECK (amount > 0),
+    detail          TEXT NOT NULL,                  -- JSON：实际供水点/路径/水量与核对依据
+    created_at      TEXT NOT NULL,
+    UNIQUE(period_id, idempotency_key)
+);
+
+-- 回执中的一条实际水流：某供水点经一条路径交付的整数水量 --------------
+CREATE TABLE IF NOT EXISTS draw_flow_paths (
+    id              INTEGER PRIMARY KEY,
+    period_id       INTEGER NOT NULL REFERENCES supply_periods(id),
+    receipt_id      INTEGER NOT NULL REFERENCES draw_receipts(id),
+    supply_point_id INTEGER NOT NULL REFERENCES supply_points(id),
+    volume          INTEGER NOT NULL CHECK (volume > 0)
+);
+
+-- 水流路径上的边（按 position 排序；空表表示供水点与目的同河段） -------
+CREATE TABLE IF NOT EXISTS draw_flow_path_edges (
+    path_id   INTEGER NOT NULL REFERENCES draw_flow_paths(id),
+    edge_id   INTEGER NOT NULL REFERENCES period_edges(id),
+    position  INTEGER NOT NULL,
+    PRIMARY KEY (path_id, position)
+);
 """
 
 
@@ -159,11 +275,12 @@ def init_db(conn: sqlite3.Connection) -> None:
 
 @contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """显式 BEGIN IMMEDIATE 的写事务上下文。"""
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        yield conn
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
+    """显式 BEGIN IMMEDIATE 的写事务上下文（进程内写锁串行化）。"""
+    with _WRITE_LOCK:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise

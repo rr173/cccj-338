@@ -11,24 +11,32 @@ import sqlite3
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
-from . import engine
+from . import engine, water
 from .db import connect, init_db, transaction, utcnow_iso
 from .errors import Conflict, DomainError, NotFound, Unprocessable
 from .schemas import (
     BatchIn,
     ChainInvalidIn,
+    DrawIn,
+    EdgeIn,
     PointIn,
     PublishIn,
+    ReachBindingIn,
     ReachIn,
     ReceiveResampleIn,
+    RequestAdjustIn,
     ResampleIn,
     ResultIn,
     RoundIn,
     SampleIn,
+    SupplyAdjustIn,
+    SupplyPointIn,
     WithdrawIn,
+    WithdrawalRequestIn,
+    PeriodIn,
 )
 
 
@@ -142,6 +150,11 @@ def _round_state(conn: sqlite3.Connection, round_id: int) -> dict[str, Any]:
     return state
 
 
+def _suspend_on_verdict_change(conn: sqlite3.Connection, round_id: int, reason: str) -> list[int]:
+    """证据变化后：若绑定轮次结论与 active 分配快照不同，暂停其未领取部分。"""
+    return water.suspend_periods_on_round_change(conn, round_id, reason)
+
+
 # --------------------------------------------------------------------- 基础档案
 @app.post("/reaches", status_code=201)
 def create_reach(body: ReachIn, conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
@@ -186,7 +199,11 @@ def add_point(round_id: int, body: PointIn, conn: sqlite3.Connection = Depends(g
             )
         except sqlite3.IntegrityError as exc:
             raise Conflict(f"该轮次采样点编码已存在: {body.code}") from exc
-        return {"id": cur.lastrowid, "round_id": round_id, "code": body.code, "name": body.name}
+        suspended = _suspend_on_verdict_change(
+            conn, round_id, f"point_added point={cur.lastrowid}"
+        )
+        return {"id": cur.lastrowid, "round_id": round_id, "code": body.code,
+                "name": body.name, "suspended_period_ids": suspended}
 
 
 # --------------------------------------------------------------------- 采样与补采
@@ -276,9 +293,13 @@ def receive_resample(request_id: int, body: ReceiveResampleIn, conn: sqlite3.Con
         _log_evidence(conn, point["round_id"], "resample_received",
                       {"point_id": req["point_id"], "request_id": request_id,
                        "new_sample_id": new_sample_id, "aliquots": body.aliquots})
+        suspended = _suspend_on_verdict_change(
+            conn, point["round_id"], f"resample_received request={request_id}"
+        )
         return {
             "id": request_id, "point_id": req["point_id"], "status": "received",
             "new_sample_id": new_sample_id, "available_aliquots": body.aliquots,
+            "suspended_period_ids": suspended,
         }
 
 
@@ -364,7 +385,11 @@ def record_result(batch_id: int, body: ResultIn, conn: sqlite3.Connection = Depe
         )
         _log_evidence(conn, batch["round_id"], "test_completed",
                       {"batch_id": batch_id, "result": body.result})
-        return {"id": batch_id, "status": "completed", "result": body.result}
+        suspended = _suspend_on_verdict_change(
+            conn, batch["round_id"], f"test_completed batch={batch_id} result={body.result}"
+        )
+        return {"id": batch_id, "status": "completed", "result": body.result,
+                "suspended_period_ids": suspended}
 
 
 @app.post("/test-batches/{batch_id}/withdraw")
@@ -380,7 +405,11 @@ def withdraw_batch(batch_id: int, body: WithdrawIn, conn: sqlite3.Connection = D
         )
         _log_evidence(conn, batch["round_id"], "test_withdrawn",
                       {"batch_id": batch_id, "reason": body.reason})
-        return {"id": batch_id, "status": "withdrawn", "reason": body.reason}
+        suspended = _suspend_on_verdict_change(
+            conn, batch["round_id"], f"test_withdrawn batch={batch_id}"
+        )
+        return {"id": batch_id, "status": "withdrawn", "reason": body.reason,
+                "suspended_period_ids": suspended}
 
 
 # --------------------------------------------------------------------- 保管链
@@ -405,9 +434,13 @@ def invalidate_chain(sample_id: int, body: ChainInvalidIn, conn: sqlite3.Connect
         _log_evidence(conn, point["round_id"], "chain_invalidated",
                       {"sample_id": sample_id, "point_id": sample["point_id"],
                        "reason": body.reason, "voided_batches": affected})
+        suspended = _suspend_on_verdict_change(
+            conn, point["round_id"], f"chain_invalidated sample={sample_id}"
+        )
         return {
             "sample_id": sample_id, "qualified": False,
             "voided_batches": affected, "reason": body.reason,
+            "suspended_period_ids": suspended,
         }
 
 
@@ -485,6 +518,223 @@ def evidence_log(round_id: int, conn: sqlite3.Connection = Depends(get_conn)) ->
             "SELECT * FROM evidence_log WHERE round_id = ? ORDER BY version", (round_id,)
         ).fetchall()
     ]
+
+
+# =====================================================================
+# 应急取水额度分配
+# =====================================================================
+# ----------------------------- 供水期建档 -----------------------------
+@app.post("/supply-periods", status_code=201)
+def create_period(body: PeriodIn, conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    with transaction(conn):
+        try:
+            cur = conn.execute(
+                "INSERT INTO supply_periods(code, name, created_at) VALUES (?, ?, ?)",
+                (body.code, body.name, utcnow_iso()),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise Conflict(f"供水期编码已存在: {body.code}") from exc
+        return {"id": cur.lastrowid, "code": body.code, "name": body.name, "status": "open"}
+
+
+@app.get("/supply-periods")
+def list_periods(conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM supply_periods ORDER BY id"
+    ).fetchall()]
+
+
+@app.get("/supply-periods/{period_id}")
+def get_period_detail(period_id: int, conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    return water.period_detail(conn, period_id)
+
+
+@app.post("/supply-periods/{period_id}/reach-bindings", status_code=201)
+def bind_reach(period_id: int, body: ReachBindingIn,
+               conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    water.get_period(conn, period_id)
+    with transaction(conn):
+        water.assert_editable(conn, period_id)
+        water.validate_reach_binding(conn, period_id, body.reach_id, body.round_id)
+        conn.execute(
+            "INSERT INTO period_reaches(period_id, reach_id, round_id, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (period_id, body.reach_id, body.round_id, utcnow_iso()),
+        )
+        return {"period_id": period_id, "reach_id": body.reach_id, "round_id": body.round_id}
+
+
+@app.post("/supply-periods/{period_id}/edges", status_code=201)
+def add_edge(period_id: int, body: EdgeIn,
+             conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    water.get_period(conn, period_id)
+    with transaction(conn):
+        water.assert_editable(conn, period_id)
+        water.validate_edge(conn, period_id, body.from_reach_id, body.to_reach_id)
+        try:
+            cur = conn.execute(
+                "INSERT INTO period_edges(period_id, from_reach_id, to_reach_id, capacity, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (period_id, body.from_reach_id, body.to_reach_id, body.capacity, utcnow_iso()),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise Conflict("该输水边已存在") from exc
+        return {"id": cur.lastrowid, "period_id": period_id,
+                "from_reach_id": body.from_reach_id, "to_reach_id": body.to_reach_id,
+                "capacity": body.capacity}
+
+
+@app.post("/supply-periods/{period_id}/supply-points", status_code=201)
+def add_supply_point(period_id: int, body: SupplyPointIn,
+                     conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    water.get_period(conn, period_id)
+    with transaction(conn):
+        water.assert_editable(conn, period_id)
+        if body.reach_id not in water._bound_reaches(conn, period_id):
+            raise Unprocessable("供水点所在河段必须先绑定采样轮次")
+        try:
+            cur = conn.execute(
+                "INSERT INTO supply_points(period_id, code, reach_id, amount, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (period_id, body.code, body.reach_id, body.amount, utcnow_iso()),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise Conflict(f"供水点编码已存在: {body.code}") from exc
+        return {"id": cur.lastrowid, "period_id": period_id, "code": body.code,
+                "reach_id": body.reach_id, "amount": body.amount}
+
+
+@app.post("/supply-periods/{period_id}/requests", status_code=201)
+def add_request(period_id: int, body: WithdrawalRequestIn,
+                conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    # 申请不在冻结范围内：开始分配后仍可新增（同级按创建顺序），下次分配生效
+    water.get_period(conn, period_id)
+    with transaction(conn):
+        if body.target_reach_id not in water._bound_reaches(conn, period_id):
+            raise Unprocessable("取水目的河段必须先绑定采样轮次")
+        try:
+            cur = conn.execute(
+                "INSERT INTO withdrawal_requests(period_id, code, target_reach_id, demand, "
+                "priority, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (period_id, body.code, body.target_reach_id, body.demand,
+                 body.priority, utcnow_iso()),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise Conflict(f"取水申请编码已存在: {body.code}") from exc
+        return {"id": cur.lastrowid, "period_id": period_id, "code": body.code,
+                "target_reach_id": body.target_reach_id, "demand": body.demand,
+                "priority": body.priority}
+
+
+# ----------------------------- 运行期调整 -----------------------------
+@app.patch("/supply-periods/{period_id}/supply-points/{point_id}")
+def adjust_supply(period_id: int, point_id: int, body: SupplyAdjustIn,
+                  conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    sp = _get(conn, "SELECT * FROM supply_points WHERE id = ? AND period_id = ?",
+              (point_id, period_id))
+    with transaction(conn):
+        used = water._consumption(conn, period_id)[0].get(point_id, 0)
+        if body.amount < used:
+            raise Unprocessable(
+                f"供水总量 {body.amount} 不能降到已实际消耗 {used} 以下"
+            )
+        conn.execute("UPDATE supply_points SET amount = ? WHERE id = ?",
+                     (body.amount, point_id))
+        suspended = water.suspend_active_allocations(
+            conn, period_id, f"supply_adjusted point={point_id}"
+        )
+        return {"id": point_id, "amount": body.amount, "used": used,
+                "suspended_allocation_ids": suspended}
+
+
+@app.patch("/supply-periods/{period_id}/requests/{request_id}")
+def adjust_request(period_id: int, request_id: int, body: RequestAdjustIn,
+                   conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    req = _get(conn, "SELECT * FROM withdrawal_requests WHERE id = ? AND period_id = ?",
+               (request_id, period_id))
+    with transaction(conn):
+        new_demand = body.demand if body.demand is not None else req["demand"]
+        new_priority = body.priority if body.priority is not None else req["priority"]
+        drawn = water._consumption(conn, period_id)[2].get(request_id, 0)
+        if new_demand < drawn:
+            raise Unprocessable(
+                f"申请需求 {new_demand} 不能降到已实际领取 {drawn} 以下"
+            )
+        conn.execute(
+            "UPDATE withdrawal_requests SET demand = ?, priority = ? WHERE id = ?",
+            (new_demand, new_priority, request_id),
+        )
+        suspended = water.suspend_active_allocations(
+            conn, period_id, f"request_adjusted request={request_id}"
+        )
+        return {"id": request_id, "demand": new_demand, "priority": new_priority,
+                "drawn": drawn, "suspended_allocation_ids": suspended}
+
+
+# ----------------------------- 分配与领取 -----------------------------
+@app.post("/supply-periods/{period_id}/allocations", status_code=201)
+def create_allocation(period_id: int,
+                      conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    with transaction(conn):
+        result = water.run_allocation(conn, period_id)
+        out = water.allocation_detail(conn, result["allocation_id"])
+        out["quotas"] = result["quotas"]
+        return out
+
+
+@app.post("/supply-periods/{period_id}/draws", status_code=201)
+def draw_water(period_id: int, body: DrawIn,
+               idempotency_key: str = Header(..., alias="Idempotency-Key",
+                                             description="领取幂等键；同键重放返回原回执"),
+               conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    with transaction(conn):
+        detail, replayed = water.draw(
+            conn, period_id, body.request_id, body.amount,
+            idempotency_key, body.allocation_id,
+        )
+        detail["replayed"] = replayed
+        return detail
+
+
+# ----------------------------- 查询 -----------------------------
+@app.get("/supply-periods/{period_id}/allocations/current")
+def current_allocation(period_id: int,
+                       conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT id FROM allocations WHERE period_id = ? ORDER BY version DESC LIMIT 1",
+        (period_id,),
+    ).fetchone()
+    if row is None:
+        raise NotFound("供水期尚未产生任何分配版本")
+    return water.allocation_detail(conn, row["id"])
+
+
+@app.get("/supply-periods/{period_id}/allocations/{allocation_id}")
+def get_allocation(period_id: int, allocation_id: int,
+                   conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    detail = water.allocation_detail(conn, allocation_id)
+    if detail["period_id"] != period_id:
+        raise NotFound("分配版本不属于该供水期")
+    return detail
+
+
+@app.get("/supply-periods/{period_id}/utilization")
+def get_utilization(period_id: int,
+                    conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    return water.utilization_detail(conn, period_id)
+
+
+@app.get("/supply-periods/{period_id}/safety")
+def get_safety(period_id: int,
+               conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    water.get_period(conn, period_id)
+    return {"period_id": period_id, "compliance": water.compliance_snapshot(conn, period_id)}
+
+
+@app.get("/supply-periods/{period_id}/receipts")
+def get_receipts(period_id: int, request_id: int | None = None,
+                 conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+    return water.list_receipts(conn, period_id, request_id)
 
 
 @app.get("/health")

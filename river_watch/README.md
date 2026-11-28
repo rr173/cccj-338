@@ -1,8 +1,10 @@
 # 巡河采样检验服务（river_watch）
 
 Python + FastAPI + SQLite 服务，记录**现场采样、实验室混样/复验**，按河段在
-每个采样轮次输出独立的**超标 / 达标 / 待定**结论。不连接任何检测设备，所有
-结果均由人工登记。
+每个采样轮次输出独立的**超标 / 达标 / 待定**结论；并在同一服务内提供
+**应急取水额度分配**：值班员按供水优先顺序把本期安全水量分给多个取水申请、
+按实际领水核销，实验室改判时重新分配尚未领取的部分。不连接任何检测设备，
+所有结果均由人工登记。
 
 ## 业务规则与实现位置
 
@@ -53,8 +55,9 @@ RIVER_WATCH_DB=/path/to.db uvicorn app.main:app
 ## 测试
 
 ```bash
-pytest -q                      # 12 个场景，覆盖全部规则
-python scripts/smoke.py        # 对运行中的服务做端到端冒烟
+pytest -q                      # 29 个场景，覆盖采样检验规则与应急取水全链路
+python scripts/smoke.py        # 对运行中的服务做采样检验端到端冒烟
+python scripts/smoke_water.py  # 对运行中的服务做应急取水端到端冒烟
 ```
 
 ## API 一览
@@ -78,6 +81,61 @@ python scripts/smoke.py        # 对运行中的服务做端到端冒烟
 | `GET /rounds/{id}/publications` | 公告列表（含 `superseded` 失效标注） |
 | `GET /rounds/{id}/evidence-log` | 证据版本流水 |
 
+## 应急取水额度分配
+
+### 业务规则与实现位置
+
+| 规则 | 实现 |
+| --- | --- |
+| 供水期 = 已有河段组成的有向无环输水网（DAG）+ 各边本期整数水量上限 + 供水点本期整数水量 + 取水申请（目的河段/需求/优先级） | `period_*`、`supply_points`、`withdrawal_requests` 表；建边即 Kahn 校验 DAG |
+| 水量统一单位、全部非负整数；优先级小值优先，同级按申请创建顺序 | Pydantic `ge=0/gt=0`；分配按 `priority, id` 排序 |
+| 参与输水的河段绑定一个已有采样轮次，**仅达标（compliant）**允许新增用水经过或从该河段供水；待定/超标均不允许 | `water.compliance_snapshot` 复用 `engine.compute_round_state`；非达标边/供水点不进网络 |
+| 首次分配后网、边容量、供水点、轮次绑定**冻结**；供水总量与申请需求/优先级仍可调整，但总量不得低于已实际消耗 | `assert_editable`；调整接口比对回执累计消耗 |
+| 一次分配给出各申请本期**可领总额度**，已领取是不可撤回的下限；按申请顺序依次使额度尽可能大，后者不能靠削减前者换更多 | `allocation.allocate`：逐申请最大流 + 锁死汇边反向残量（字典序最大） |
+| 允许跨供水点、跨路径拆水；已领水按原实际来源/路径扣除，重分配不改写来源、不退回、不重复使用 | 回执不可变；剩余容量 = 本期量 − 全部回执累计 |
+| 领取可多次部分进行；回执记录本次实际供水点、路径、整数水量且合计等于领取量 | `draw_flow_paths`/`draw_flow_path_edges` + DAG 流量分解 |
+| 已发放且未暂停的各申请剩余额度须**同时可兑现**，不能只看本次有路就占用别人的供水/通道 | `allocation.plan_receipt`：本次领取 + 全部剩余额度同网最大流校验 |
+| 同一分配下先领哪个申请，都不减少其他申请尚可兑现的额度 | 全局可兑现性 + 回执按实累计扣减 |
+| 供水/需求调整或检验操作改变绑定河段达标资格 → 未领取部分**立即暂停**；恢复达标也须重新分配后才能继续领 | 调整接口与检验接口（结果登记/撤回/保管链失效/补采接收/加点）调用暂停钩子 |
+| 重新分配替换旧版未领承诺（superseded），保留全部已领事实；旧版本的新领取拒绝 | `allocations.status`；领取只认当前 active 版本 |
+| 领取幂等：同键重试返回原成功回执（即使其后已重新分配），同键不同内容报 409 | `draw_receipts` 唯一幂等键 + 内容比对 |
+| 并发的领取、改判、调整、重新分配不得超用、重复核销或混用版本 | 进程内写锁 + `BEGIN IMMEDIATE` 串行化；额度/容量条件在事务内重算 |
+| 查询区分需求、已领取、尚可领取、缺额，并给出供水与边容量核对依据 | `GET .../utilization`、`GET .../allocations/{id}` |
+| 不要求唯一的最优输水路线 | 最大流给出可行整数流，分解出的路径仅为本次实际采用方案 |
+
+### 应急取水 API 一览
+
+| 方法 & 路径 | 说明 |
+| --- | --- |
+| `POST /supply-periods` | 建供水期 |
+| `GET /supply-periods` / `GET /supply-periods/{id}` | 列表 / 详情（含网、供水点、申请、各版本状态） |
+| `POST /supply-periods/{id}/reach-bindings` | 绑定参与输水的河段与采样轮次（首次分配前） |
+| `POST /supply-periods/{id}/edges` | 加有向输水边及本期容量（DAG 校验，首次分配前） |
+| `POST /supply-periods/{id}/supply-points` | 建供水点（本期水量，首次分配前） |
+| `POST /supply-periods/{id}/requests` | 建取水申请（开始分配后仍可新增，下次分配生效） |
+| `PATCH /supply-periods/{id}/supply-points/{point_id}` | 调整供水总量（不得低于已消耗，触发暂停） |
+| `PATCH /supply-periods/{id}/requests/{request_id}` | 调整申请需求/优先级（需求不得低于已领，触发暂停） |
+| `POST /supply-periods/{id}/allocations` | 分配/重新分配，产生新版本并替换旧版未领承诺 |
+| `POST /supply-periods/{id}/draws` | 领取（请求头 `Idempotency-Key` 必填；可带 `allocation_id`） |
+| `GET /supply-periods/{id}/allocations/current` | 最新版本（含 active/suspended/superseded 状态） |
+| `GET /supply-periods/{id}/allocations/{alloc_id}` | 指定版本的额度、已领、尚可领、缺额与容量核对 |
+| `GET /supply-periods/{id}/utilization` | 按申请的需求/已领/尚可领/缺额 + 供水点与边的用量/剩余 |
+| `GET /supply-periods/{id}/safety` | 各绑定河段当前达标资格快照 |
+| `GET /supply-periods/{id}/receipts` | 领取回执（实际供水点、路径、水量，可按申请过滤） |
+
+### 典型时序
+
+```bash
+# 1. 用既有接口准备若干"达标"河段（建河段→轮次→点→采样→个测阴性）
+# 2. 建供水期、绑定河段轮次、加边、供水点、取水申请
+curl -X POST $B/supply-periods/1/allocations          # 首次分配（此后网络冻结）
+curl -X POST $B/supply-periods/1/draws \
+     -H 'Idempotency-Key: draw-001' -H 'Content-Type: application/json' \
+     -d '{"request_id": 10, "amount": 3}'             # 部分领取，回执含实际路径
+# 3. 实验室改判 / 调整供水或需求 → 当前版本自动 suspended
+curl -X POST $B/supply-periods/1/allocations          # 重新分配：已领保留，未领重算
+```
+
 ## 设计要点
 
 1. **结论不持久化、随时重算**：库中只存原始事实（样本、批次、结果、撤回、
@@ -91,3 +149,14 @@ python scripts/smoke.py        # 对运行中的服务做端到端冒烟
    快照保持发布时原样不被改写。
 4. **无设备依赖**：检验结果仅通过 API 登记，invalid 与有效结果走同一套
    冻结/扣量流程。
+5. **取水额度用最大流建模**：输水网即流网络，边容量/供水点水量为整数容量，
+   取水申请为汇。分配用"逐申请最大流 + 汇边反向残量锁定"实现顺序字典序
+   最大；领取把"本次 + 全部剩余额度"放进同一多源多汇网络做最大流，保证
+   全局同时可兑现，再对净流量做 DAG 分解得到回执路径（`app/allocation.py`，
+   纯函数、无第三方依赖、整数流保证整数水量）。
+6. **回执是唯一事实源**：供水点已发、边已过水量、申请已领量都从不可变
+   回执实时累计；重新分配只替换 `allocation_entries` 中的未领承诺，绝不
+   改写或删除回执，因此已领水的来源与路径不可变更、不会被重复使用。
+7. **并发与重启**：所有写事务经进程内写锁 + `BEGIN IMMEDIATE` 串行化，
+   幂等键有唯一约束兜底；数据全部落在 SQLite，服务重启后用同一库文件即可
+   继续本期业务，旧库与原采样检验接口完全保留。

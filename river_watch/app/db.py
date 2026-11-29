@@ -368,6 +368,147 @@ CREATE TABLE IF NOT EXISTS remittance_order_lines (
     amount    INTEGER NOT NULL CHECK (amount > 0),
     UNIQUE(order_id, charge_id)
 );
+
+-- ===================================================================
+-- 装桶批次与召回（领水后装桶 → 多仓中转 → 安置点签收）
+-- 桶数一律为非负整数；同仓同规格密封桶不按批次分垛，账上只记桶数，
+-- 盘点的批次标签是唯一能确定"某仓含某批多少桶"的事实。
+-- 本流程只涉及整桶移动，无开桶、损耗或退库。
+-- ===================================================================
+
+-- 仓配计划：每个计划统一每桶水量，入库装桶批次关联已有的实际领水回执 ---
+CREATE TABLE IF NOT EXISTS packing_plans (
+    id          INTEGER PRIMARY KEY,
+    code        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    litres_per_bucket INTEGER NOT NULL CHECK (litres_per_bucket > 0),
+    created_at  TEXT NOT NULL
+);
+
+-- 仓库 ----------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS warehouses (
+    id          INTEGER PRIMARY KEY,
+    plan_id     INTEGER NOT NULL REFERENCES packing_plans(id),
+    code        TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    UNIQUE(plan_id, code)
+);
+
+-- 安置点 --------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS shelters (
+    id          INTEGER PRIMARY KEY,
+    plan_id     INTEGER NOT NULL REFERENCES packing_plans(id),
+    code        TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    UNIQUE(plan_id, code)
+);
+
+-- 装桶入库批次：关联一张已有实领回执；同一回执可分次装桶 ----------------
+-- 同一计划内全部装桶批次的累计用水量不得超过该回执实领量。
+CREATE TABLE IF NOT EXISTS bucket_batches (
+    id            INTEGER PRIMARY KEY,
+    plan_id       INTEGER NOT NULL REFERENCES packing_plans(id),
+    code          TEXT NOT NULL,
+    receipt_id    INTEGER NOT NULL REFERENCES draw_receipts(id),
+    warehouse_id  INTEGER NOT NULL REFERENCES warehouses(id),
+    buckets       INTEGER NOT NULL CHECK (buckets > 0),
+    created_at    TEXT NOT NULL,
+    UNIQUE(plan_id, code)
+);
+
+-- 仓间调拨：登记时仅登记，双方确认（accept）后才受理并记扣库/入仓 ------
+CREATE TABLE IF NOT EXISTS warehouse_transfers (
+    id                INTEGER PRIMARY KEY,
+    plan_id           INTEGER NOT NULL REFERENCES packing_plans(id),
+    code              TEXT NOT NULL,
+    from_warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
+    to_warehouse_id   INTEGER NOT NULL REFERENCES warehouses(id),
+    buckets           INTEGER NOT NULL CHECK (buckets > 0),
+    status            TEXT NOT NULL DEFAULT 'pending'
+                      CHECK (status IN ('pending', 'accepted')),
+    accepted_at       TEXT,
+    created_at        TEXT NOT NULL,
+    UNIQUE(plan_id, code)
+);
+
+-- 安置点交付：登记时仅登记，签收（sign）后才受理并记扣库/签收 ----------
+CREATE TABLE IF NOT EXISTS shelter_deliveries (
+    id              INTEGER PRIMARY KEY,
+    plan_id         INTEGER NOT NULL REFERENCES packing_plans(id),
+    code            TEXT NOT NULL,
+    warehouse_id    INTEGER NOT NULL REFERENCES warehouses(id),
+    shelter_id      INTEGER NOT NULL REFERENCES shelters(id),
+    buckets         INTEGER NOT NULL CHECK (buckets > 0),
+    status          TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'signed')),
+    signed_at       TEXT,
+    created_at      TEXT NOT NULL,
+    UNIQUE(plan_id, code)
+);
+
+-- 受理记账序号：入库 / 调拨受理 / 签收各追加一行，按 id 单调递增。
+-- 盘点锚定在某一记账之后，因此"记账顺序"就是本表 id 顺序。
+CREATE TABLE IF NOT EXISTS plan_events (
+    id          INTEGER PRIMARY KEY,
+    plan_id     INTEGER NOT NULL REFERENCES packing_plans(id),
+    kind        TEXT NOT NULL
+                CHECK (kind IN ('intake', 'transfer_accepted', 'delivery_signed')),
+    ref_id      INTEGER NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+-- 盘点：锚定在某笔记账之后，给出当时涉及各仓、各批次的完整桶数快照。
+-- 可晚于后续调拨/签收才录入；须与全部已有记录相容才采纳。
+CREATE TABLE IF NOT EXISTS inventory_counts (
+    id              INTEGER PRIMARY KEY,
+    plan_id         INTEGER NOT NULL REFERENCES packing_plans(id),
+    after_event_id  INTEGER NOT NULL REFERENCES plan_events(id),
+    counted_at      TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS inventory_count_lines (
+    count_id     INTEGER NOT NULL REFERENCES inventory_counts(id),
+    warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
+    batch_id     INTEGER NOT NULL REFERENCES bucket_batches(id),
+    buckets      INTEGER NOT NULL CHECK (buckets >= 0),
+    PRIMARY KEY (count_id, warehouse_id, batch_id)
+);
+
+-- 召回：以装桶批次为单位（同一批次只登记一次） -------------------------
+CREATE TABLE IF NOT EXISTS recalls (
+    id              INTEGER PRIMARY KEY,
+    plan_id         INTEGER NOT NULL REFERENCES packing_plans(id),
+    batch_id        INTEGER NOT NULL REFERENCES bucket_batches(id),
+    reason          TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    UNIQUE(plan_id, batch_id)
+);
+
+-- 通知处置：已召回批次在某签收单上"可能桶数"大于零即须通知 ------------
+-- confirmed_at 记录安置点已确认收到；not_required_at 记录后来证实无需通知。
+-- 两者可同时存在：已确认的签收单后来被盘点证实无需通知时，确认记录保留。
+CREATE TABLE IF NOT EXISTS recall_notices (
+    id              INTEGER PRIMARY KEY,
+    plan_id         INTEGER NOT NULL REFERENCES packing_plans(id),
+    batch_id        INTEGER NOT NULL REFERENCES bucket_batches(id),
+    delivery_id     INTEGER NOT NULL REFERENCES shelter_deliveries(id),
+    confirmed_at    TEXT,
+    not_required_at TEXT,
+    created_at      TEXT NOT NULL,
+    UNIQUE(batch_id, delivery_id)
+);
+
+-- 计划域变动请求的幂等键（文档重送返回原记录；内容不同 409） -----------
+CREATE TABLE IF NOT EXISTS packing_requests (
+    request_key   TEXT PRIMARY KEY,
+    endpoint      TEXT NOT NULL,
+    request_json  TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
 """
 
 

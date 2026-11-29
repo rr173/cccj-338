@@ -57,10 +57,11 @@ RIVER_WATCH_DB=/path/to.db uvicorn app.main:app
 ## 测试
 
 ```bash
-pytest -q                          # 50 个场景，覆盖采样检验、应急取水与输水费用结算全链路
+pytest -q                          # 69 个场景，覆盖采样检验、应急取水、输水费用结算与装桶召回全链路
 python scripts/smoke.py            # 对运行中的服务做采样检验端到端冒烟
 python scripts/smoke_water.py      # 对运行中的服务做应急取水端到端冒烟
 python scripts/smoke_settlement.py # 对运行中的服务做输水费用结算端到端冒烟
+python scripts/smoke_packing.py    # 对运行中的服务做装桶批次召回端到端冒烟
 ```
 
 ## API 一览
@@ -218,6 +219,107 @@ curl $B/settlement/units/1
 
 （`$K` 代表请求头 `-H 'Idempotency-Key: <唯一键>'`，所有结算变动接口必填。）
 
+## 装桶批次与召回
+
+应急供水领取后装桶，经多个中转仓送达安置点。仓库平时只记调拨桶数，同仓
+同规格密封桶不按批次分垛，也没有逐桶出库记录，但盘点时可以读取桶上的
+批次标签。本模块记录装桶入库、仓间调拨与安置点签收，**以装桶批次为单位
+召回**：给出每个仓、每张已签收单"可能含有该批桶数"的最小/最大值，据此
+封存仓库、生成待通知清单，并支持补登盘点后立即重判。
+
+### 业务规则与实现位置
+
+| 规则 | 实现 |
+| --- | --- |
+| 每个仓配计划统一每桶水量；入库装桶批次关联一张已有实领回执，登记入库仓与桶数 | `packing_plans`、`bucket_batches`；`packing.create_intake` |
+| 同一回执可分次装桶；同一计划内全部装桶批次的累计用水量不得超过该回执实领量 | `create_intake` 按 `桶数 × 每桶水量` 累计校验 |
+| 仓间调拨登记起讫仓与桶数；安置点签收登记发出仓、安置点与桶数 | `warehouse_transfers`、`shelter_deliveries`（先 `pending`） |
+| 服务只受理双方已确认的调拨、已签收的交付；受理时一起记扣库与入仓/签收 | `accept_transfer`、`sign_delivery` |
+| 仓内实存不足时拒绝受理 | 受理事务内按已受理记账累计实存校验 |
+| 同一单据重送返回原记录，内容不同则拒绝 | `packing_requests` 幂等键 + 规范化内容比对 |
+| 以服务记账顺序为准，旧记录保留 | 受理事实追加 `plan_events`（自增 id 即顺序）；事实表只追加不改写 |
+| 本流程只涉及整桶移动，无开桶、损耗或退库 | 每个批次计划内守恒：入库 = 各仓库存 + 已签收 |
+| 召回以装桶批次为单位；给出每仓当前可能含该批桶数的最小/最大值 | `bucket_flow` 时间展开库存网络，目标弧二分求界 |
+| 范围涵盖所有符合截至当前所知事实的实际分桶方式；同一桶分流只去一处，汇合只计一次 | 整数单位流：一条前向路径，逐仓库存受总账上界约束 |
+| 任一已召回批次在某仓的上限大于零，该仓即停止一切出库 | `packing._sealed_ids`；受理出库时事务内重算，不复用过期放行 |
+| 上限大于零的签收单进入待通知清单；可登记安置点已确认收到通知 | `recall_notices`（`confirmed_at`） |
+| 清单区分仍待通知、已确认、后来证实无需通知；确认记录在无需通知时也保留 | `notice.status` 由 `confirmed_at`/`not_required_at` 推导，二者可并存 |
+| 值班员可补登某次入库/调拨/签收记账后当时相关仓的完整盘点（各批桶数） | `inventory_counts` 锚定 `after_event_id`，逐仓逐批 |
+| 盘点可晚于后续调拨/签收录入，但必须与全部已有记录相容 | 按锚定层参与推演，而不是按录入时刻重排 |
+| 不能给出任何相容分桶方式时拒收盘点，处置清单和库存不变 | 采纳前在事务内校验；不符即回滚 |
+| 采纳盘点后立即重新判断封存和通知；历史签收事实保持原样 | `_refresh` 重算，`shelter_deliveries` 不改写 |
+| 并发的召回、盘点、出库有一致的生效次序 | 进程内写锁 + `BEGIN IMMEDIATE` 串行化，写后统一重算 |
+
+### 装桶召回 API 一览
+
+| 方法 & 路径 | 说明 |
+| --- | --- |
+| `POST /packing-plans` | 建仓配计划（统一每桶水量） |
+| `GET /packing-plans` / `GET /packing-plans/{id}` | 列表 / 详情（仓库、安置点、批次、调拨、签收、记账、库存、召回） |
+| `POST /packing-plans/{id}/warehouses` | 建仓库 |
+| `POST /packing-plans/{id}/shelters` | 建安置点 |
+| `POST /packing-plans/{id}/intakes` | 装桶入库（关联实领回执，累计用水不得超领） |
+| `GET /packing-plans/{id}/batches` | 装桶批次列表 |
+| `POST /packing-plans/{id}/transfers` | 登记仓间调拨（草稿） |
+| `POST /packing-plans/{id}/transfers/{tid}/accept` | 双方确认受理（扣库入仓；封存仓或库存不足拒绝） |
+| `POST /packing-plans/{id}/deliveries` | 登记安置点交付（草稿） |
+| `POST /packing-plans/{id}/deliveries/{did}/sign` | 安置点签收受理（扣库；封存仓或库存不足拒绝） |
+| `POST /packing-plans/{id}/recalls` | 召回某装桶批次，立即重算封存仓与待通知 |
+| `GET /packing-plans/{id}/recalls` | 召回列表（含各仓可能桶数区间） |
+| `POST /packing-plans/{id}/inventory-counts` | 补登盘点（锚定某笔记账之后；不相容拒收） |
+| `GET /packing-plans/{id}/inventory-counts` | 盘点记录 |
+| `GET /packing-plans/{id}/recall-disposal` | 召回处置：封存仓、签收单通知状态（待通知/已确认/无需通知） |
+| `POST /packing-plans/{id}/recall-notices/{nid}/confirm` | 登记安置点已确认收到通知 |
+
+### 典型时序
+
+```bash
+# 前提：已有领取回执（POST /supply-periods/{id}/draws 产生，实领 100）
+curl -X POST $B/packing-plans -H "$K" \
+     -d '{"code":"PK1","name":"中转","litres_per_bucket":10}'
+curl -X POST $B/packing-plans/1/warehouses -H "$K" -d '{"code":"W1","name":"仓一"}'
+curl -X POST $B/packing-plans/1/warehouses -H "$K" -d '{"code":"W2","name":"仓二"}'
+curl -X POST $B/packing-plans/1/shelters   -H "$K" -d '{"code":"SH","name":"安置点"}'
+# 装桶入库：同一回执分两批，共 10 桶 × 10 = 100，恰好用满实领
+curl -X POST $B/packing-plans/1/intakes -H "$K" \
+     -d '{"code":"B1","receipt_id":1,"warehouse_id":1,"buckets":5}'
+curl -X POST $B/packing-plans/1/intakes -H "$K" \
+     -d '{"code":"B2","receipt_id":1,"warehouse_id":1,"buckets":5}'
+# 调拨登记后受理（扣库入仓）；交付签收（扣库）
+curl -X POST $B/packing-plans/1/transfers -H "$K" \
+     -d '{"code":"T1","from_warehouse_id":1,"to_warehouse_id":2,"buckets":4}'
+curl -X POST $B/packing-plans/1/transfers/1/accept -H "$K"
+curl -X POST $B/packing-plans/1/deliveries -H "$K" \
+     -d '{"code":"D1","warehouse_id":1,"shelter_id":1,"buckets":2}'
+curl -X POST $B/packing-plans/1/deliveries/1/sign -H "$K"
+# 召回 B1 → 每仓可能桶数区间；上限>0 的仓封存、签收单待通知
+curl -X POST $B/packing-plans/1/recalls -H "$K" \
+     -d '{"batch_id":1,"reason":"质量复核"}'
+curl $B/packing-plans/1/recall-disposal
+# 补登盘点（锚定签收那笔记账，ev 为 plan_events.id）→ 立即重判封存与通知
+curl -X POST $B/packing-plans/1/inventory-counts -H "$K" \
+     -d '{"after_event_id":4,"counted_at":"2026-11-29T13:00:00Z",
+          "lines":[{"warehouse_id":1,"batch_id":1,"buckets":4},
+                   {"warehouse_id":1,"batch_id":2,"buckets":0},
+                   {"warehouse_id":2,"batch_id":1,"buckets":1},
+                   {"warehouse_id":2,"batch_id":2,"buckets":3}]}'
+curl -X POST $B/packing-plans/1/recall-notices/1/confirm -H "$K"
+```
+
+（`$K` 代表请求头 `-H 'Idempotency-Key: <唯一键>'`，装桶域所有变动接口必填。）
+
+### 召回范围的计算口径
+
+- 已受理的入库、调拨、签收按 `plan_events` 自增顺序组成时间线；盘点锚定在
+  某笔记账之后，因此"晚录入"的盘点表达的是当时的事实，不必重排历史。
+- 对每个装桶批次建立时间展开的整数流网络：库存弧受该仓该层**总账库存**
+  上界约束，调拨/签收拆出本批份额弧。目标弧（某仓当前库存、或某张签收单
+  的份额）的最小/最大可行流量即召回区间。整数流保证"同一桶分流只去一处、
+  汇合只计一次"；区间是安全的上界范围（可能略宽，但绝不漏掉可能的仓或
+  签收单）。
+- 盘点给出精确的逐仓逐批桶数，把批次钉死；若与全部记账/盘点不存在任何
+  相容分桶方式，则拒收且不改动处置清单与库存。
+
 ## 设计要点
 
 1. **结论不持久化、随时重算**：库中只存原始事实（样本、批次、结果、撤回、
@@ -247,3 +349,7 @@ curl $B/settlement/units/1
    幂等键有唯一约束兜底；数据全部落在 SQLite，服务重启后用同一库文件即可
    继续本期业务，旧库与原采样检验接口完全保留（结算表均为
    `CREATE TABLE IF NOT EXISTS`，旧库打开即自动补齐，不影响既有数据）。
+9. **装桶召回按批次流动实时推导**：仓库只记总账桶数，批次归属由盘点约束
+   与时间展开库存网络共同确定（`app/bucket_flow.py`，纯标准库整数流）。
+   召回区间、封存仓与通知清单都在读时现算；盘点锚定记账序号而非录入时刻，
+   所以"晚补录"的盘点仍能正确重判历史，而历史签收事实保持原样。

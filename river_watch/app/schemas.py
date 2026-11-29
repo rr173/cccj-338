@@ -181,3 +181,68 @@ class ConfirmReceivedIn(BaseModel):
 
 class ConfirmUnpaidIn(BaseModel):
     note: str | None = None
+
+
+# ====================================================================
+# 装桶批次与召回（桶数一律为非负整数，由各字段 gt=0/ge=0 约束）
+# ====================================================================
+class PackingPlanIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=128)
+    litres_per_bucket: int = Field(gt=0, description="本计划统一的每桶水量")
+
+
+class WarehouseIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=128)
+
+
+class ShelterIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=128)
+
+
+class IntakeIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    receipt_id: int = Field(description="已有的实际领水回执")
+    warehouse_id: int = Field(description="入库仓")
+    buckets: int = Field(gt=0)
+
+
+class TransferRegisterIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    from_warehouse_id: int
+    to_warehouse_id: int
+    buckets: int = Field(gt=0)
+
+
+class DeliveryRegisterIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    warehouse_id: int = Field(description="发出仓")
+    shelter_id: int
+    buckets: int = Field(gt=0)
+
+
+class RecallIn(BaseModel):
+    batch_id: int
+    reason: str = Field(min_length=1, max_length=512)
+
+
+class CountLineIn(BaseModel):
+    warehouse_id: int
+    batch_id: int
+    buckets: int = Field(ge=0)
+
+
+class InventoryCountIn(BaseModel):
+    after_event_id: int = Field(description="盘点锚定在其后的那笔记账（plan_events.id）")
+    counted_at: str = Field(min_length=1, max_length=64,
+                            description="盘点时间（业务时间，可晚于后续记账录入）")
+    lines: list[CountLineIn] = Field(
+        min_length=1,
+        description="盘点覆盖的各仓、各装桶批次桶数（含 0；未列出的批次视为 0）",
+    )
+
+
+class NoticeConfirmIn(BaseModel):
+    note: str | None = None

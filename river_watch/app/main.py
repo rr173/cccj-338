@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
-from . import engine, settlement, water
+from . import engine, packing, settlement, water
 from .db import connect, init_db, transaction, utcnow_iso
 from .errors import Conflict, DomainError, NotFound, Unprocessable
 from .schemas import (
@@ -23,14 +23,21 @@ from .schemas import (
     ChargeImportIn,
     ConfirmReceivedIn,
     ConfirmUnpaidIn,
+    CountLineIn,
+    DeliveryRegisterIn,
     DepositIn,
     DisputeIn,
     DrawIn,
     EdgeIn,
+    IntakeIn,
+    InventoryCountIn,
+    NoticeConfirmIn,
+    PackingPlanIn,
     PointIn,
     PublishIn,
     ReachBindingIn,
     ReachIn,
+    RecallIn,
     ReceiveResampleIn,
     RemittanceOrderIn,
     RequestAdjustIn,
@@ -40,8 +47,11 @@ from .schemas import (
     RoundIn,
     SampleIn,
     SettlementUnitIn,
+    ShelterIn,
     SupplyAdjustIn,
     SupplyPointIn,
+    TransferRegisterIn,
+    WarehouseIn,
     WithdrawIn,
     WithdrawalRequestIn,
     PeriodIn,
@@ -940,3 +950,200 @@ def confirm_order_unpaid(order_id: int, body: ConfirmUnpaidIn,
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+# =====================================================================
+# 装桶批次与召回（领水后装桶 → 多仓中转 → 安置点签收）
+#
+# 变动请求均须带请求头 Idempotency-Key：同一文档重送返回原记录，
+# 同键不同内容报 409；所有写操作在同一事务内串行生效。
+# =====================================================================
+PackKey = Header(..., alias="Idempotency-Key", description="变动请求幂等键；重送返回原记录")
+
+
+@app.post("/packing-plans", status_code=201)
+def create_packing_plan(body: PackingPlanIn,
+                        idempotency_key: str = PackKey,
+                        conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """建仓配计划：统一每桶水量。"""
+    with transaction(conn):
+        return packing.idempotent(
+            conn, idempotency_key, "POST /packing-plans", body.model_dump(),
+            lambda: packing.create_plan(conn, body.code, body.name,
+                                       body.litres_per_bucket),
+        )
+
+
+@app.get("/packing-plans")
+def list_packing_plans(conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+    return packing.list_plans(conn)
+
+
+@app.get("/packing-plans/{plan_id}")
+def get_packing_plan(plan_id: int,
+                     conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    return packing.plan_detail(conn, plan_id)
+
+
+@app.post("/packing-plans/{plan_id}/warehouses", status_code=201)
+def create_warehouse(plan_id: int, body: WarehouseIn,
+                     idempotency_key: str = PackKey,
+                     conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    with transaction(conn):
+        return packing.idempotent(
+            conn, idempotency_key, f"POST /packing-plans/{plan_id}/warehouses",
+            body.model_dump(),
+            lambda: packing.add_warehouse(conn, plan_id, body.code, body.name),
+        )
+
+
+@app.post("/packing-plans/{plan_id}/shelters", status_code=201)
+def create_shelter(plan_id: int, body: ShelterIn,
+                   idempotency_key: str = PackKey,
+                   conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    with transaction(conn):
+        return packing.idempotent(
+            conn, idempotency_key, f"POST /packing-plans/{plan_id}/shelters",
+            body.model_dump(),
+            lambda: packing.add_shelter(conn, plan_id, body.code, body.name),
+        )
+
+
+@app.post("/packing-plans/{plan_id}/intakes", status_code=201)
+def create_intake(plan_id: int, body: IntakeIn,
+                  idempotency_key: str = PackKey,
+                  conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """装桶入库：关联已有实领回执，累计用水量不得超过回执实领量。"""
+    with transaction(conn):
+        return packing.idempotent(
+            conn, idempotency_key, f"POST /packing-plans/{plan_id}/intakes",
+            body.model_dump(),
+            lambda: packing.create_intake(
+                conn, plan_id, body.code, body.receipt_id,
+                body.warehouse_id, body.buckets),
+        )
+
+
+@app.get("/packing-plans/{plan_id}/batches")
+def list_batches(plan_id: int,
+                 conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+    return packing.list_batches(conn, plan_id)
+
+
+@app.post("/packing-plans/{plan_id}/transfers", status_code=201)
+def register_transfer(plan_id: int, body: TransferRegisterIn,
+                      idempotency_key: str = PackKey,
+                      conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """登记仓间调拨（草稿）；双方确认后受理。"""
+    with transaction(conn):
+        return packing.idempotent(
+            conn, idempotency_key, f"POST /packing-plans/{plan_id}/transfers",
+            body.model_dump(),
+            lambda: packing.register_transfer(
+                conn, plan_id, body.code, body.from_warehouse_id,
+                body.to_warehouse_id, body.buckets),
+        )
+
+
+@app.post("/packing-plans/{plan_id}/transfers/{transfer_id}/accept")
+def accept_transfer(plan_id: int, transfer_id: int,
+                    idempotency_key: str = PackKey,
+                    conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """双方确认受理：同时记扣库与入仓；库存不足拒绝。"""
+    with transaction(conn):
+        return packing.idempotent(
+            conn, idempotency_key,
+            f"POST /packing-plans/{plan_id}/transfers/{transfer_id}/accept",
+            {"transfer_id": transfer_id},
+            lambda: packing.accept_transfer(conn, plan_id, transfer_id),
+        )
+
+
+@app.post("/packing-plans/{plan_id}/deliveries", status_code=201)
+def register_delivery(plan_id: int, body: DeliveryRegisterIn,
+                      idempotency_key: str = PackKey,
+                      conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """登记安置点交付（草稿）；签收后受理。"""
+    with transaction(conn):
+        return packing.idempotent(
+            conn, idempotency_key, f"POST /packing-plans/{plan_id}/deliveries",
+            body.model_dump(),
+            lambda: packing.register_delivery(
+                conn, plan_id, body.code, body.warehouse_id,
+                body.shelter_id, body.buckets),
+        )
+
+
+@app.post("/packing-plans/{plan_id}/deliveries/{delivery_id}/sign")
+def sign_delivery(plan_id: int, delivery_id: int,
+                  idempotency_key: str = PackKey,
+                  conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """安置点签收受理：同时记扣发出仓；库存不足拒绝。"""
+    with transaction(conn):
+        return packing.idempotent(
+            conn, idempotency_key,
+            f"POST /packing-plans/{plan_id}/deliveries/{delivery_id}/sign",
+            {"delivery_id": delivery_id},
+            lambda: packing.sign_delivery(conn, plan_id, delivery_id),
+        )
+
+
+@app.post("/packing-plans/{plan_id}/recalls", status_code=201)
+def create_recall(plan_id: int, body: RecallIn,
+                  idempotency_key: str = PackKey,
+                  conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """通知召回某装桶批次：立即重算封存仓与待通知签收单。"""
+    with transaction(conn):
+        return packing.idempotent(
+            conn, idempotency_key, f"POST /packing-plans/{plan_id}/recalls",
+            body.model_dump(),
+            lambda: packing.register_recall(conn, plan_id, body.batch_id, body.reason),
+        )
+
+
+@app.get("/packing-plans/{plan_id}/recalls")
+def list_recalls(plan_id: int,
+                 conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+    return packing.list_recalls(conn, plan_id)
+
+
+@app.post("/packing-plans/{plan_id}/inventory-counts", status_code=201)
+def create_inventory_count(plan_id: int, body: InventoryCountIn,
+                           idempotency_key: str = PackKey,
+                           conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """补登盘点：锚定某笔记账之后，与全部已有记录相容才采纳。"""
+    with transaction(conn):
+        return packing.idempotent(
+            conn, idempotency_key, f"POST /packing-plans/{plan_id}/inventory-counts",
+            body.model_dump(),
+            lambda: packing.register_count(
+                conn, plan_id, body.after_event_id, body.counted_at,
+                [ln.model_dump() for ln in body.lines]),
+        )
+
+
+@app.get("/packing-plans/{plan_id}/inventory-counts")
+def list_inventory_counts(plan_id: int,
+                          conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+    return packing.list_counts(conn, plan_id)
+
+
+@app.get("/packing-plans/{plan_id}/recall-disposal")
+def recall_disposal(plan_id: int,
+                    conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """召回处置查询：哪些仓必须暂停出库、哪些签收单待通知/已确认/无需通知。"""
+    return packing.disposal(conn, plan_id)
+
+
+@app.post("/packing-plans/{plan_id}/recall-notices/{notice_id}/confirm")
+def confirm_recall_notice(plan_id: int, notice_id: int, body: NoticeConfirmIn,
+                          idempotency_key: str = PackKey,
+                          conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """登记安置点已确认收到召回通知。"""
+    with transaction(conn):
+        return packing.idempotent(
+            conn, idempotency_key,
+            f"POST /packing-plans/{plan_id}/recall-notices/{notice_id}/confirm",
+            {"notice_id": notice_id, **body.model_dump()},
+            lambda: packing.confirm_notice(conn, plan_id, notice_id, body.note),
+        )

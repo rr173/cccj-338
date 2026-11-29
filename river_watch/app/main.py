@@ -14,12 +14,17 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
-from . import engine, water
+from . import engine, settlement, water
 from .db import connect, init_db, transaction, utcnow_iso
 from .errors import Conflict, DomainError, NotFound, Unprocessable
 from .schemas import (
     BatchIn,
     ChainInvalidIn,
+    ChargeImportIn,
+    ConfirmReceivedIn,
+    ConfirmUnpaidIn,
+    DepositIn,
+    DisputeIn,
     DrawIn,
     EdgeIn,
     PointIn,
@@ -27,11 +32,14 @@ from .schemas import (
     ReachBindingIn,
     ReachIn,
     ReceiveResampleIn,
+    RemittanceOrderIn,
     RequestAdjustIn,
     ResampleIn,
+    ResolveDisputeIn,
     ResultIn,
     RoundIn,
     SampleIn,
+    SettlementUnitIn,
     SupplyAdjustIn,
     SupplyPointIn,
     WithdrawIn,
@@ -735,6 +743,198 @@ def get_safety(period_id: int,
 def get_receipts(period_id: int, request_id: int | None = None,
                  conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
     return water.list_receipts(conn, period_id, request_id)
+
+
+# =====================================================================
+# 输水费用结算（费用导入 / 争议处理 / 汇款指令 / 结算资金）
+#
+# 所有变动请求均须带请求头 Idempotency-Key：同键同内容重放原响应，
+# 同键异内容报 409；所有写操作在同一事务内串行生效。
+# =====================================================================
+IdemKey = Header(..., alias="Idempotency-Key", description="变动请求幂等键；同键重放返回原响应")
+
+
+# ----------------------------- 结算单位与资金 -----------------------------
+@app.post("/settlement/units", status_code=201)
+def create_settlement_unit(body: SettlementUnitIn,
+                           idempotency_key: str = IdemKey,
+                           conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    with transaction(conn):
+        return settlement.idempotent(
+            conn, idempotency_key, "POST /settlement/units", body.model_dump(),
+            lambda: settlement.create_unit(conn, body.code, body.name),
+        )
+
+
+@app.get("/settlement/units")
+def list_settlement_units(conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+    return settlement.list_units(conn)
+
+
+@app.get("/settlement/units/{unit_id}")
+def get_unit_funds(unit_id: int,
+                   conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """按单位查可用资金与在途占用（含入金/已收/已付累计）。"""
+    return settlement.unit_funds(conn, unit_id)
+
+
+@app.post("/settlement/deposits", status_code=201)
+def create_deposit(body: DepositIn,
+                   idempotency_key: str = IdemKey,
+                   conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """单位登记追加已缴存的结算资金；外部流水号全局唯一。"""
+    with transaction(conn):
+        return settlement.idempotent(
+            conn, idempotency_key, "POST /settlement/deposits", body.model_dump(),
+            lambda: settlement.register_deposit(
+                conn, body.unit_id, body.amount, body.external_ref, body.note),
+        )
+
+
+@app.get("/settlement/deposits")
+def list_deposits(unit_id: int | None = None,
+                  conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+    return settlement.list_deposits(conn, unit_id)
+
+
+# ----------------------------- 费用导入 -----------------------------
+@app.post("/settlement/charge-imports", status_code=201)
+def import_charges(body: ChargeImportIn,
+                   idempotency_key: str = IdemKey,
+                   conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """把一张已有领取回执导入为费用：每条实际水路上每条经过的边各一条。
+
+    一张回执只入账一次；重复导入内容一致返回原费用（核对），不一致报 409。
+    """
+    payload = body.model_dump()
+    with transaction(conn):
+        return settlement.idempotent(
+            conn, idempotency_key, "POST /settlement/charge-imports", payload,
+            lambda: settlement.import_charges(
+                conn, body.receipt_id, body.payer_unit_id,
+                [e.model_dump() for e in body.edge_rates]),
+        )
+
+
+@app.get("/settlement/charge-imports/{import_id}")
+def get_charge_import(import_id: int,
+                      conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    return settlement.get_import(conn, import_id)
+
+
+# ----------------------------- 费用查询 -----------------------------
+@app.get("/settlement/charges")
+def list_charges(receipt_id: int | None = None,
+                 period_id: int | None = None,
+                 payer_unit_id: int | None = None,
+                 payee_unit_id: int | None = None,
+                 status: str | None = None,
+                 conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+    """费用列表（按回执/供水期/现认定收付款单位/状态过滤），含认定方向核对数。"""
+    return settlement.list_charges(conn, receipt_id, period_id,
+                                   payer_unit_id, payee_unit_id, status)
+
+
+@app.get("/settlement/charges/{charge_id}")
+def get_charge(charge_id: int,
+               conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """费用详情：原水路、现认定、各单位对的应付/到账/在途/待结、争议与汇款记录。"""
+    return settlement.charge_detail(conn, charge_id)
+
+
+@app.get("/settlement/pairs/{ux}/{uy}")
+def get_pair_summary(ux: int, uy: int,
+                     conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """按单位对汇总：该对之间每条费用的应付/实际到账/在途/待结与合计。"""
+    return settlement.pair_summary(conn, ux, uy)
+
+
+# ----------------------------- 争议 -----------------------------
+@app.post("/settlement/charges/{charge_id}/disputes", status_code=201)
+def open_dispute(charge_id: int, body: DisputeIn,
+                 idempotency_key: str = IdemKey,
+                 conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """对费用提出争议：立即暂停该费用的新汇款（在途指令不受影响）。"""
+    with transaction(conn):
+        return settlement.idempotent(
+            conn, idempotency_key, f"POST /settlement/charges/{charge_id}/disputes",
+            {"charge_id": charge_id, **body.model_dump()},
+            lambda: settlement.open_dispute(conn, charge_id, body.reason),
+        )
+
+
+@app.post("/settlement/disputes/{dispute_id}/resolve")
+def resolve_dispute(dispute_id: int, body: ResolveDisputeIn,
+                    idempotency_key: str = IdemKey,
+                    conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """处理争议：确认原费用 / 改金额（含归零）/ 改为另一组收付款单位，并记录原因。"""
+    with transaction(conn):
+        return settlement.idempotent(
+            conn, idempotency_key, f"POST /settlement/disputes/{dispute_id}/resolve",
+            {"dispute_id": dispute_id, **body.model_dump()},
+            lambda: settlement.resolve_dispute(
+                conn, dispute_id, body.reason, body.new_amount,
+                body.new_payer_unit_id, body.new_payee_unit_id),
+        )
+
+
+# ----------------------------- 汇款指令 -----------------------------
+@app.post("/settlement/orders", status_code=201)
+def register_order(body: RemittanceOrderIn,
+                   idempotency_key: str = IdemKey,
+                   conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """合开汇款指令：同一付款方/收款方、若干费用各自部分金额。
+
+    登记成功即在途并占用付款方可用资金；费用与资金占用随整张指令一起
+    生效或一起失败。
+    """
+    with transaction(conn):
+        return settlement.idempotent(
+            conn, idempotency_key, "POST /settlement/orders", body.model_dump(),
+            lambda: settlement.register_order(
+                conn, body.payer_unit_id, body.payee_unit_id,
+                [line.model_dump() for line in body.lines], body.note),
+        )
+
+
+@app.get("/settlement/orders")
+def list_orders(unit_id: int | None = None, status: str | None = None,
+                conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+    return settlement.list_orders(conn, unit_id, status)
+
+
+@app.get("/settlement/orders/{order_id}")
+def get_order(order_id: int,
+              conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    return settlement.order_detail(conn, order_id)
+
+
+@app.post("/settlement/orders/{order_id}/confirm-received")
+def confirm_order_received(order_id: int, body: ConfirmReceivedIn,
+                           idempotency_key: str = IdemKey,
+                           conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """凭外部流水号确认整张到账（终态）：所占金额成为收款方可用资金。"""
+    with transaction(conn):
+        return settlement.idempotent(
+            conn, idempotency_key,
+            f"POST /settlement/orders/{order_id}/confirm-received",
+            {"order_id": order_id, **body.model_dump()},
+            lambda: settlement.confirm_received(conn, order_id, body.external_ref),
+        )
+
+
+@app.post("/settlement/orders/{order_id}/confirm-unpaid")
+def confirm_order_unpaid(order_id: int, body: ConfirmUnpaidIn,
+                         idempotency_key: str = IdemKey,
+                         conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """确认未付款（终态）：占用释放回付款方。"""
+    with transaction(conn):
+        return settlement.idempotent(
+            conn, idempotency_key,
+            f"POST /settlement/orders/{order_id}/confirm-unpaid",
+            {"order_id": order_id, **body.model_dump()},
+            lambda: settlement.confirm_unpaid(conn, order_id, body.note),
+        )
 
 
 @app.get("/health")

@@ -251,6 +251,123 @@ CREATE TABLE IF NOT EXISTS draw_flow_path_edges (
     position  INTEGER NOT NULL,
     PRIMARY KEY (path_id, position)
 );
+
+-- ===================================================================
+-- 输水费用结算（费用导入 / 争议处理 / 汇款指令 / 结算资金）
+-- 金额一律为同一最小货币单位的非负整数；费用的原费率/原金额/原单位
+-- 不可变，争议处理只改"现认定"字段；汇款指令登记即在途并占用付款方
+-- 可用资金，到账/未付款两种确认均为终态。
+-- ===================================================================
+
+-- 结算单位（输水边运营单位、取水付款单位等） ---------------------------
+CREATE TABLE IF NOT EXISTS settlement_units (
+    id          INTEGER PRIMARY KEY,
+    code        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+-- 结算域变动请求的幂等键（全局唯一；同键同内容重放原响应，异内容冲突） --
+CREATE TABLE IF NOT EXISTS settlement_requests (
+    request_key   TEXT PRIMARY KEY,
+    endpoint      TEXT NOT NULL,                -- 接口标识（含路径参数）
+    request_json  TEXT NOT NULL,                -- 规范化请求内容（排序后的 JSON）
+    response_json TEXT NOT NULL,                -- 首次成功的响应（重放原样返回）
+    created_at    TEXT NOT NULL
+);
+
+-- 外部流水号全局唯一登记（入金与到账确认共用同一命名空间） --------------
+CREATE TABLE IF NOT EXISTS settlement_external_refs (
+    ref         TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL CHECK (kind IN ('deposit', 'order_received')),
+    created_at  TEXT NOT NULL
+);
+
+-- 费用导入批：一张领取回执的费用只入账一次（receipt_id 唯一） ----------
+CREATE TABLE IF NOT EXISTS charge_imports (
+    id            INTEGER PRIMARY KEY,
+    period_id     INTEGER NOT NULL REFERENCES supply_periods(id),
+    receipt_id    INTEGER NOT NULL REFERENCES draw_receipts(id) UNIQUE,
+    payer_unit_id INTEGER NOT NULL REFERENCES settlement_units(id),
+    payload       TEXT NOT NULL,                -- 规范化导入内容（重复导入核对用）
+    created_at    TEXT NOT NULL
+);
+
+-- 输水费用：一条实际水路 × 一条经过的边 = 一条费用 ----------------------
+-- 原 volume/rate/amount/收付款单位不可变；cur_* 为争议处理后的现认定值。
+CREATE TABLE IF NOT EXISTS water_charges (
+    id                 INTEGER PRIMARY KEY,
+    import_id          INTEGER NOT NULL REFERENCES charge_imports(id),
+    period_id          INTEGER NOT NULL REFERENCES supply_periods(id),
+    receipt_id         INTEGER NOT NULL REFERENCES draw_receipts(id),
+    request_id         INTEGER NOT NULL REFERENCES withdrawal_requests(id),
+    path_id            INTEGER NOT NULL REFERENCES draw_flow_paths(id),
+    edge_id            INTEGER NOT NULL REFERENCES period_edges(id),
+    volume             INTEGER NOT NULL CHECK (volume > 0),   -- 该路实领量
+    rate               INTEGER NOT NULL CHECK (rate >= 0),    -- 每单位水量费率
+    amount             INTEGER NOT NULL CHECK (amount >= 0),  -- 原金额 = volume × rate
+    payer_unit_id      INTEGER NOT NULL REFERENCES settlement_units(id),
+    payee_unit_id      INTEGER NOT NULL REFERENCES settlement_units(id),
+    status             TEXT NOT NULL DEFAULT 'active'
+                       CHECK (status IN ('active', 'disputed')),
+    cur_amount         INTEGER NOT NULL CHECK (cur_amount >= 0),
+    cur_payer_unit_id  INTEGER NOT NULL REFERENCES settlement_units(id),
+    cur_payee_unit_id  INTEGER NOT NULL REFERENCES settlement_units(id),
+    created_at         TEXT NOT NULL,
+    UNIQUE(path_id, edge_id)                -- 一条费用只入账一次
+);
+
+-- 费用争议：提出即暂停该费用新汇款；处理时确认/改额/改单位并记录原因 ----
+CREATE TABLE IF NOT EXISTS charge_disputes (
+    id                 INTEGER PRIMARY KEY,
+    charge_id          INTEGER NOT NULL REFERENCES water_charges(id),
+    reason             TEXT NOT NULL,
+    status             TEXT NOT NULL CHECK (status IN ('open', 'resolved')),
+    created_at         TEXT NOT NULL,
+    resolved_at        TEXT,
+    resolution         TEXT CHECK (resolution IS NULL OR resolution IN
+                       ('confirm', 'adjust', 'reassign', 'adjust_reassign')),
+    resolution_reason  TEXT,
+    new_amount         INTEGER CHECK (new_amount IS NULL OR new_amount >= 0),
+    new_payer_unit_id  INTEGER REFERENCES settlement_units(id),
+    new_payee_unit_id  INTEGER REFERENCES settlement_units(id)
+);
+-- 同一费用同时最多一个未决争议
+CREATE UNIQUE INDEX IF NOT EXISTS ux_charge_disputes_open
+    ON charge_disputes(charge_id) WHERE status = 'open';
+
+-- 结算资金入金（单位登记追加已缴存资金；外部流水号全局唯一） ------------
+CREATE TABLE IF NOT EXISTS settlement_deposits (
+    id           INTEGER PRIMARY KEY,
+    unit_id      INTEGER NOT NULL REFERENCES settlement_units(id),
+    amount       INTEGER NOT NULL CHECK (amount > 0),
+    external_ref TEXT NOT NULL,
+    note         TEXT,
+    created_at   TEXT NOT NULL
+);
+
+-- 汇款指令：同一付款方/收款方若干费用的部分金额合开一张 ----------------
+CREATE TABLE IF NOT EXISTS remittance_orders (
+    id             INTEGER PRIMARY KEY,
+    payer_unit_id  INTEGER NOT NULL REFERENCES settlement_units(id),
+    payee_unit_id  INTEGER NOT NULL REFERENCES settlement_units(id),
+    total_amount   INTEGER NOT NULL CHECK (total_amount > 0),
+    status         TEXT NOT NULL DEFAULT 'in_flight'
+                   CHECK (status IN ('in_flight', 'received', 'unpaid')),
+    external_ref   TEXT,                        -- 到账确认的外部流水号
+    note           TEXT,
+    created_at     TEXT NOT NULL,
+    confirmed_at   TEXT
+);
+
+-- 指令行：某费用在本指令中承担的金额（允许部分金额） --------------------
+CREATE TABLE IF NOT EXISTS remittance_order_lines (
+    id        INTEGER PRIMARY KEY,
+    order_id  INTEGER NOT NULL REFERENCES remittance_orders(id),
+    charge_id INTEGER NOT NULL REFERENCES water_charges(id),
+    amount    INTEGER NOT NULL CHECK (amount > 0),
+    UNIQUE(order_id, charge_id)
+);
 """
 
 

@@ -3,8 +3,10 @@
 Python + FastAPI + SQLite 服务，记录**现场采样、实验室混样/复验**，按河段在
 每个采样轮次输出独立的**超标 / 达标 / 待定**结论；并在同一服务内提供
 **应急取水额度分配**：值班员按供水优先顺序把本期安全水量分给多个取水申请、
-按实际领水核销，实验室改判时重新分配尚未领取的部分。不连接任何检测设备，
-所有结果均由人工登记。
+按实际领水核销，实验室改判时重新分配尚未领取的部分；以及**输水费用结算**：
+把已有领取回执按实际水路导入为费用（每条经过边一条），支持费用争议处理、
+合开汇款指令与单位结算资金管理。不连接任何检测设备与支付通道，
+所有结果与资金变动均由人工登记。
 
 ## 业务规则与实现位置
 
@@ -55,9 +57,10 @@ RIVER_WATCH_DB=/path/to.db uvicorn app.main:app
 ## 测试
 
 ```bash
-pytest -q                      # 29 个场景，覆盖采样检验规则与应急取水全链路
-python scripts/smoke.py        # 对运行中的服务做采样检验端到端冒烟
-python scripts/smoke_water.py  # 对运行中的服务做应急取水端到端冒烟
+pytest -q                          # 50 个场景，覆盖采样检验、应急取水与输水费用结算全链路
+python scripts/smoke.py            # 对运行中的服务做采样检验端到端冒烟
+python scripts/smoke_water.py      # 对运行中的服务做应急取水端到端冒烟
+python scripts/smoke_settlement.py # 对运行中的服务做输水费用结算端到端冒烟
 ```
 
 ## API 一览
@@ -136,6 +139,85 @@ curl -X POST $B/supply-periods/1/draws \
 curl -X POST $B/supply-periods/1/allocations          # 重新分配：已领保留，未领重算
 ```
 
+## 输水费用结算
+
+应急供水的输水边由不同单位运营。本模块把**已有领取回执**按实际水路导入为
+费用，支持费用争议处理、按单位对合开**汇款指令**，并管理各单位的**结算资金**
+（入金、在途占用、到账确认）。所有金额按同一最小货币单位记账（非负整数），
+实际汇款在外部完成，服务只记账与核对。
+
+### 业务规则与实现位置
+
+| 规则 | 实现 |
+| --- | --- |
+| 值班员选定已有领取回执，为取水申请指定付款单位，为经过的每条边指定收款单位与每单位水量非负整数费率；收、付款单位须不同 | `POST /settlement/charge-imports`；校验在 `app/settlement.py: import_charges` |
+| 每条实际水路上每条经过的边各产生一条费用，金额 = 该路实领量 × 费率 | 费用由 `draw_flow_paths` × `draw_flow_path_edges` 展开生成 |
+| 一条费用只入账一次；重复导入同内容核对原费用，改费率等异内容拒绝覆盖 | `charge_imports.receipt_id` 唯一 + 导入内容指纹比对；`water_charges UNIQUE(path_id, edge_id)` |
+| 费用的原费率/原金额/原单位不可变；争议处理只改"现认定"字段 | `water_charges` 原值列与 `cur_*` 认定列分离 |
+| 提出争议即暂停该费用的新汇款；在途指令不受影响 | `water_charges.status='disputed'`；指令登记时校验 |
+| 处理争议：确认原费用 / 改金额（含归零）/ 改为另一组收付款单位，并记录处理原因 | `charge_disputes`（open→resolved，同费用同时最多一个未决，部分唯一索引保证） |
+| 每条费用按两单位之间的方向核对：现认定应付、实际到账净额、在途、待结 | `settlement._pair_balance` 实时推导，不落地冗余余额 |
+| 多付部分由原收款单位退回（反向指令）；欠付部分由认定的付款单位补足 | 待结 = 认定应付 − 到账净额：正可付、负可退，方向由符号决定 |
+| 责任改给另一单位时，原单位之间的退款与新单位之间的应付分别结算；一条费用的余额不抵销另一条费用 | 认定应付只属于当前认定对；旧对到账净额全部转为应退；每条费用独立核算 |
+| 单位登记追加已缴存结算资金；外部入金与到账确认的流水号全局唯一 | `settlement_deposits` + `settlement_external_refs` 统一登记表 |
+| 同一付款方/收款方选取若干费用及各自部分金额合开一张汇款指令；登记即在途、固定双方与各项金额、占用付款方可用资金 | `remittance_orders` + `remittance_order_lines`；可用资金 = 入金 + 已确认流入 − 已确认流出 − 在途流出 |
+| 新指令须同时满足：付款方可用资金充足；每条费用金额不超过扣除同方向在途后的待结缺额 | 指令登记事务内逐项校验（`register_order`） |
+| 同一费用在同一对单位间只能有一个方向的在途汇款 | 登记时校验反向在途为 0 |
+| 凭外部流水号确认整张到账 → 所占金额成为收款方可用资金；确认未付款 → 释放回付款方；两种确认均为终态 | `remittance_orders.status: in_flight→received/unpaid`，终态不可再变 |
+| 争议和责任更正可以在指令在途时发生，后到确认仍按原指令结算 | 指令行固定费用与金额、指令固定双方；确认只改指令状态 |
+| 按费用和单位对查询应付/到账/在途/待结，可核对到原水路、争议及汇款记录；按单位查可用资金与在途占用 | `GET /settlement/charges/{id}`、`GET /settlement/pairs/{ux}/{uy}`、`GET /settlement/units/{id}` |
+| 变动请求可用请求键安全重试，异内容同键冲突 | 请求头 `Idempotency-Key` 必填；`settlement_requests` 全局唯一键 + 内容指纹 |
+| 并发的更正、登记和确认按一致次序生效；费用与资金占用随整张指令一起生效或一起失败 | 进程内写锁 + `BEGIN IMMEDIATE` 串行化；整单校验与写入同事务 |
+
+### 输水费用结算 API 一览
+
+| 方法 & 路径 | 说明 |
+| --- | --- |
+| `POST /settlement/units` | 登记结算单位（须带 `Idempotency-Key`，下同） |
+| `GET /settlement/units` / `GET /settlement/units/{id}` | 单位列表 / 单位资金（可用、在途占用、入金/已收/已付累计） |
+| `POST /settlement/deposits` | 登记追加已缴存资金（`external_ref` 全局唯一） |
+| `GET /settlement/deposits` | 入金记录（可按 `unit_id` 过滤） |
+| `POST /settlement/charge-imports` | 把已有回执导入为费用（回执只入账一次） |
+| `GET /settlement/charge-imports/{id}` | 导入批详情（含全部费用） |
+| `GET /settlement/charges` | 费用列表（按回执/供水期/现认定单位/状态过滤，含认定方向核对数） |
+| `GET /settlement/charges/{id}` | 费用详情：原水路、现认定、各单位对方向核对、争议与汇款记录 |
+| `GET /settlement/pairs/{ux}/{uy}` | 按单位对汇总每条费用的应付/到账/在途/待结与合计 |
+| `POST /settlement/charges/{id}/disputes` | 提出争议（暂停该费用新汇款） |
+| `POST /settlement/disputes/{id}/resolve` | 处理争议：确认 / 改金额（含归零）/ 改单位组 + 处理原因 |
+| `POST /settlement/orders` | 合开汇款指令（同付款方收款方、若干费用部分金额；登记即在途并占用资金） |
+| `GET /settlement/orders` / `GET /settlement/orders/{id}` | 指令列表（按单位/状态过滤）/ 详情 |
+| `POST /settlement/orders/{id}/confirm-received` | 凭外部流水号确认整张到账（终态） |
+| `POST /settlement/orders/{id}/confirm-unpaid` | 确认未付款（终态，释放占用） |
+
+### 典型时序
+
+```bash
+# 前提：已有领取回执（POST /supply-periods/{id}/draws 产生）
+curl -X POST $B/settlement/units -H "$K" -d '{"code":"PAYER","name":"取水付款单位"}'
+curl -X POST $B/settlement/units -H "$K" -d '{"code":"EDGE-1","name":"边一运营单位"}'
+curl -X POST $B/settlement/deposits -H "$K" \
+     -d '{"unit_id":1,"amount":1000,"external_ref":"BANK-DEP-1"}'   # 付款方入金
+# 导入回执：每条经过边指定收款单位与费率 → 每条水路×每条边各一条费用
+curl -X POST $B/settlement/charge-imports -H "$K" \
+     -d '{"receipt_id":1,"payer_unit_id":1,
+          "edge_rates":[{"edge_id":5,"payee_unit_id":2,"rate":2}]}'
+# 合开汇款指令（在途占用）→ 外部汇款 → 凭流水号确认到账
+curl -X POST $B/settlement/orders -H "$K" \
+     -d '{"payer_unit_id":1,"payee_unit_id":2,"lines":[{"charge_id":1,"amount":12}]}'
+curl -X POST $B/settlement/orders/1/confirm-received -H "$K" \
+     -d '{"external_ref":"BANK-TX-1"}'
+# 争议与处理：暂停新汇款 → 改金额/改单位 → 多退少补分别结算
+curl -X POST $B/settlement/charges/1/disputes -H "$K" -d '{"reason":"费率复核"}'
+curl -X POST $B/settlement/disputes/1/resolve -H "$K" \
+     -d '{"reason":"复核后改额","new_amount":5}'
+# 核对：费用方向明细 / 单位对汇总 / 单位资金
+curl $B/settlement/charges/1
+curl $B/settlement/pairs/1/2
+curl $B/settlement/units/1
+```
+
+（`$K` 代表请求头 `-H 'Idempotency-Key: <唯一键>'`，所有结算变动接口必填。）
+
 ## 设计要点
 
 1. **结论不持久化、随时重算**：库中只存原始事实（样本、批次、结果、撤回、
@@ -157,6 +239,11 @@ curl -X POST $B/supply-periods/1/allocations          # 重新分配：已领保
 6. **回执是唯一事实源**：供水点已发、边已过水量、申请已领量都从不可变
    回执实时累计；重新分配只替换 `allocation_entries` 中的未领承诺，绝不
    改写或删除回执，因此已领水的来源与路径不可变更、不会被重复使用。
-7. **并发与重启**：所有写事务经进程内写锁 + `BEGIN IMMEDIATE` 串行化，
+7. **费用与资金全部实时推导**：费用原值不可变，争议只改 `cur_*` 认定列；
+   每条费用在单位对方向上的应付/到账/在途/待结、单位的可用资金与在途
+   占用，都从费用表、指令表、入金表现在算（`app/settlement.py`），不落地
+   冗余余额，因此更正、登记、确认按事务顺序天然一致，重启后无状态漂移。
+8. **并发与重启**：所有写事务经进程内写锁 + `BEGIN IMMEDIATE` 串行化，
    幂等键有唯一约束兜底；数据全部落在 SQLite，服务重启后用同一库文件即可
-   继续本期业务，旧库与原采样检验接口完全保留。
+   继续本期业务，旧库与原采样检验接口完全保留（结算表均为
+   `CREATE TABLE IF NOT EXISTS`，旧库打开即自动补齐，不影响既有数据）。

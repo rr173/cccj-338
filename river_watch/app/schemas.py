@@ -115,3 +115,69 @@ class DrawIn(BaseModel):
     allocation_id: int | None = Field(
         default=None, description="可选：指定领取所针对的分配版本；不传则使用当前 active 版本"
     )
+
+
+# ====================================================================
+# 输水费用结算（金额一律为同一最小货币单位的非负整数）
+# ====================================================================
+class SettlementUnitIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=128)
+
+
+class DepositIn(BaseModel):
+    unit_id: int
+    amount: int = Field(gt=0, description="追加的已缴存结算资金（最小货币单位）")
+    external_ref: str = Field(min_length=1, max_length=128,
+                              description="外部入金流水号（与到账确认流水号全局唯一）")
+    note: str | None = None
+
+
+class EdgeRateIn(BaseModel):
+    edge_id: int
+    payee_unit_id: int
+    rate: int = Field(ge=0, description="每单位水量的非负整数费率")
+
+
+class ChargeImportIn(BaseModel):
+    receipt_id: int = Field(description="已有领取回执")
+    payer_unit_id: int = Field(description="取水申请的付款单位")
+    edge_rates: list[EdgeRateIn] = Field(
+        default_factory=list,
+        description="回执实际水路经过的每条边的收款单位与费率（须恰好覆盖全部经过边）",
+    )
+
+
+class DisputeIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=512)
+
+
+class ResolveDisputeIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=512, description="处理原因")
+    new_amount: int | None = Field(default=None, ge=0,
+                                   description="改金额（含归零）；不传表示金额不变")
+    new_payer_unit_id: int | None = Field(default=None,
+                                          description="改为另一组付款单位（须与收款单位同时给出）")
+    new_payee_unit_id: int | None = Field(default=None,
+                                          description="改为另一组收款单位（须与付款单位同时给出）")
+
+
+class OrderLineIn(BaseModel):
+    charge_id: int
+    amount: int = Field(gt=0, description="本指令为该费用承担的金额（允许部分金额）")
+
+
+class RemittanceOrderIn(BaseModel):
+    payer_unit_id: int
+    payee_unit_id: int
+    lines: list[OrderLineIn] = Field(min_length=1)
+    note: str | None = None
+
+
+class ConfirmReceivedIn(BaseModel):
+    external_ref: str = Field(min_length=1, max_length=128,
+                              description="外部到账流水号（与入金流水号全局唯一）")
+
+
+class ConfirmUnpaidIn(BaseModel):
+    note: str | None = None
